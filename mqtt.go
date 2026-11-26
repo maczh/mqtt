@@ -2,8 +2,10 @@ package mqtt
 
 import (
 	"errors"
+	"fmt"
 	"math/rand"
 	"strings"
+	"sync"
 	"time"
 
 	paho "github.com/eclipse/paho.mqtt.golang"
@@ -14,24 +16,21 @@ import (
 )
 
 type mqtt struct {
-	configData []byte
-	conf       *koanf.Koanf
-	client     paho.Client
-	// Topics      []SubTopics
+	mu          sync.RWMutex
+	configData  []byte
+	conf        *koanf.Koanf
+	client      paho.Client
 	multi       bool
 	tags        []string
 	connections map[string]*connection
 }
-
 type connection struct {
-	Client   paho.Client
-	Broker   string
-	ClientId string
-	Username string
-	Password string
-	Topics   []SubTopics
+	mu                                   sync.RWMutex
+	reconnectMu                          sync.Mutex
+	Client                               paho.Client
+	Broker, ClientId, Username, Password string
+	Topics                               []SubTopics
 }
-
 type SubTopics struct {
 	Topic       string
 	Qos         byte
@@ -41,244 +40,300 @@ type SubTopics struct {
 var MQTT = &mqtt{}
 var logger = gologger.GetLogger()
 
-func (m *mqtt) Init(configData []byte) {
-	m.configData = configData
-	m.conf = koanf.New(".")
-	if err := m.conf.Load(rawbytes.Provider(m.configData), yaml.Parser()); err != nil {
+func (m *mqtt) Init(data []byte) {
+	conf := koanf.New(".")
+	if err := conf.Load(rawbytes.Provider(data), yaml.Parser()); err != nil {
 		logger.Error("load config failed, err: " + err.Error())
 		return
 	}
-	if m.connections == nil || len(m.connections) == 0 {
+	m.Close()
+	m.mu.Lock()
+	m.configData = append([]byte(nil), data...)
+	m.conf = conf
+	m.multi = conf.Bool("go.data.mqtt.multi")
+	m.connections = make(map[string]*connection)
+	m.tags = nil
+	if m.multi {
+		for _, raw := range strings.Split(conf.String("go.data.mqtt.conns"), ",") {
+			if tag := strings.TrimSpace(raw); tag != "" {
+				m.tags = append(m.tags, tag)
+			}
+		}
+	}
+	tags := append([]string(nil), m.tags...)
+	multi := m.multi
+	m.mu.Unlock()
+	if multi {
+		for _, tag := range tags {
+			m.initConnection(tag, conf.String("go.data.mqtt."+tag+".broker"), conf.String("go.data.mqtt."+tag+".clientId"), conf.String("go.data.mqtt."+tag+".username"), conf.String("go.data.mqtt."+tag+".password"))
+		}
+	} else {
+		m.initConnection("0", conf.String("go.data.mqtt.broker"), conf.String("go.data.mqtt.clientId"), conf.String("go.data.mqtt.username"), conf.String("go.data.mqtt.password"))
+	}
+}
+func (m *mqtt) initConnection(tag, broker, id, user, password string) {
+	c := &connection{Broker: broker, ClientId: id + "-" + generateRandHexString(4), Username: user, Password: password, Topics: make([]SubTopics, 0)}
+	m.mu.Lock()
+	if m.connections == nil {
 		m.connections = make(map[string]*connection)
-		m.tags = make([]string, 0)
-		m.multi = m.conf.Bool("go.data.mqtt.multi")
-		if m.multi {
-			tags := strings.Split(m.conf.String("go.data.mqtt.conns"), ",")
-			m.tags = tags
-			for _, tag := range tags {
-				conn := &connection{
-					Broker:   m.conf.String("go.data.mqtt." + tag + ".broker"),
-					ClientId: m.conf.String("go.data.mqtt."+tag+".clientId") + "-" + generateRandHexString(4),
-					Username: m.conf.String("go.data.mqtt." + tag + ".username"),
-					Password: m.conf.String("go.data.mqtt." + tag + ".password"),
-					Topics:   make([]SubTopics, 0),
-				}
-				conn.Client = paho.NewClient(paho.NewClientOptions().SetCleanSession(false).SetAutoReconnect(true).AddBroker(conn.Broker).SetClientID(conn.ClientId).SetUsername(conn.Username).SetPassword(conn.Password).SetOnConnectHandler(conn.onConnectHandler))
-				if token := conn.Client.Connect(); token.Wait() && token.Error() != nil {
-					logger.Error("connect mqtt broker failed, tag: " + tag + ", err: " + token.Error().Error())
-					continue
-				}
-				m.connections[tag] = conn
-				logger.Info("connect mqtt broker success, tag: " + tag + ", broker: " + conn.Broker + ", clientId: " + conn.ClientId)
-			}
-		} else {
-			conn := &connection{
-				Broker:   m.conf.String("go.data.mqtt.broker"),
-				ClientId: m.conf.String("go.data.mqtt.clientId") + "-" + generateRandHexString(4),
-				Username: m.conf.String("go.data.mqtt.username"),
-				Password: m.conf.String("go.data.mqtt.password"),
-				Topics:   make([]SubTopics, 0),
-			}
-			conn.Client = paho.NewClient(paho.NewClientOptions().SetCleanSession(false).SetAutoReconnect(true).AddBroker(conn.Broker).SetClientID(conn.ClientId).SetUsername(conn.Username).SetPassword(conn.Password).SetOnConnectHandler(conn.onConnectHandler))
-			if token := conn.Client.Connect(); token.Wait() && token.Error() != nil {
-				logger.Error("connect mqtt broker failed, err: " + token.Error().Error())
-				return
-			}
-			m.connections["0"] = conn
-			logger.Info("connect mqtt broker success, broker: " + conn.Broker + ", clientId: " + conn.ClientId)
-		}
+	}
+	m.connections[tag] = c
+	m.mu.Unlock()
+	if _, err := c.connect(); err != nil {
+		logger.Error("connect mqtt broker failed, tag: " + tag + ", err: " + err.Error())
 	}
 }
-
+func (c *connection) newClient() paho.Client {
+	return paho.NewClient(paho.NewClientOptions().SetCleanSession(false).SetAutoReconnect(true).AddBroker(c.Broker).SetClientID(c.ClientId).SetUsername(c.Username).SetPassword(c.Password).SetOnConnectHandler(c.onConnectHandler))
+}
+func (c *connection) currentClient() paho.Client { c.mu.RLock(); defer c.mu.RUnlock(); return c.Client }
+func (c *connection) connect() (paho.Client, error) {
+	c.reconnectMu.Lock()
+	defer c.reconnectMu.Unlock()
+	c.mu.RLock()
+	old := c.Client
+	c.mu.RUnlock()
+	if old != nil && old.IsConnected() {
+		return old, nil
+	}
+	client := c.newClient()
+	token := client.Connect()
+	if !token.Wait() {
+		return nil, errors.New("mqtt connect did not complete")
+	}
+	if err := token.Error(); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	c.Client = client
+	c.mu.Unlock()
+	return client, nil
+}
 func (c *connection) onConnectHandler(client paho.Client) {
-	if len(c.Topics) > 0 {
-		logger.Info("重新连接成功，重新订阅主题...")
-		for _, topic := range c.Topics {
-			token := c.Client.Subscribe(topic.Topic, topic.Qos, safeHandler(*topic.HandlerFunc))
-			if token.Error() != nil {
-				logger.Error("subscribe topic failed, topic: " + topic.Topic + ", err: " + token.Error().Error())
-				return
-			}
-			token.Wait()
+	if client == nil {
+		return
+	}
+	c.mu.RLock()
+	topics := append([]SubTopics(nil), c.Topics...)
+	c.mu.RUnlock()
+	for _, t := range topics {
+		if t.HandlerFunc == nil {
+			continue
+		}
+		token := client.Subscribe(t.Topic, t.Qos, safeHandler(*t.HandlerFunc))
+		if token.Wait() && token.Error() != nil {
+			logger.Error("resubscribe topic failed, topic: " + t.Topic + ", err: " + token.Error().Error())
 		}
 	}
 }
-
-func (m *mqtt) GetConnection(tag ...string) (*connection, error) {
-	if !m.multi {
-		if m.connections["0"].Client.IsConnected() {
-			return m.connections["0"], nil
-		} else {
-			conn := m.connections["0"]
-			conn.Client = paho.NewClient(paho.NewClientOptions().SetCleanSession(false).SetAutoReconnect(true).AddBroker(conn.Broker).SetClientID(conn.ClientId).SetUsername(conn.Username).SetPassword(conn.Password).SetOnConnectHandler(conn.onConnectHandler))
-			if token := conn.Client.Connect(); token.Wait() && token.Error() != nil {
-				logger.Error("reconnect mqtt broker failed, err: " + token.Error().Error())
-				return nil, token.Error()
-			}
-			m.connections["0"] = conn
-			logger.Info("reconnect mqtt broker success, broker: " + conn.Broker + ", clientId: " + conn.ClientId)
-			return conn, nil
+func (c *connection) trackSubscription(topic string, qos byte, handler paho.MessageHandler) {
+	if topic == "" || handler == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := range c.Topics {
+		if c.Topics[i].Topic == topic {
+			h := handler
+			c.Topics[i] = SubTopics{topic, qos, &h}
+			return
 		}
 	}
-	if len(tag) == 0 || tag[0] == "" {
+	h := handler
+	c.Topics = append(c.Topics, SubTopics{topic, qos, &h})
+}
+func (c *connection) removeSubscriptions(topics ...string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(topics) == 0 {
+		c.Topics = nil
+		return
+	}
+	wanted := make(map[string]struct{}, len(topics))
+	for _, t := range topics {
+		wanted[t] = struct{}{}
+	}
+	kept := c.Topics[:0]
+	for _, s := range c.Topics {
+		if _, ok := wanted[s.Topic]; !ok {
+			kept = append(kept, s)
+		}
+	}
+	c.Topics = kept
+}
+func (m *mqtt) get(tag string) (*connection, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.connections == nil {
+		return nil, errors.New("mqtt is not initialized")
+	}
+	if !m.multi {
+		tag = "0"
+	} else if tag == "" {
 		return nil, errors.New("tag is required for multi connections")
 	}
-	if _, ok := m.connections[tag[0]]; !ok {
-		return nil, errors.New("connection not found for tag: " + tag[0])
+	c := m.connections[tag]
+	if c == nil {
+		return nil, errors.New("connection not found for tag: " + tag)
 	}
-	if m.connections[tag[0]].Client.IsConnected() {
-		return m.connections[tag[0]], nil
-	} else {
-		conn := m.connections[tag[0]]
-		conn.Client = paho.NewClient(paho.NewClientOptions().SetCleanSession(false).SetAutoReconnect(true).AddBroker(conn.Broker).SetClientID(conn.ClientId).SetUsername(conn.Username).SetPassword(conn.Password).SetOnConnectHandler(conn.onConnectHandler))
-		if token := conn.Client.Connect(); token.Wait() && token.Error() != nil {
-			logger.Error("reconnect mqtt broker failed, tag: " + tag[0] + ", err: " + token.Error().Error())
-			return nil, token.Error()
-		}
-		m.connections[tag[0]] = conn
-		return conn, nil
-	}
-
+	return c, nil
 }
-
+func (m *mqtt) GetConnection(tags ...string) (*connection, error) {
+	tag := ""
+	if len(tags) > 0 {
+		tag = tags[0]
+	}
+	c, err := m.get(tag)
+	if err != nil {
+		return nil, err
+	}
+	_, err = c.connect()
+	return c, err
+}
 func (m *mqtt) Close() {
-	if !m.multi {
-		if len(m.connections["0"].Topics) > 0 {
-			topics := make([]string, 0)
-			for _, topic := range m.connections["0"].Topics {
-				topics = append(topics, topic.Topic)
-			}
-			m.connections["0"].Client.Unsubscribe(topics...)
+	m.mu.Lock()
+	conns := m.connections
+	m.connections = nil
+	m.mu.Unlock()
+	for _, c := range conns {
+		if c == nil {
+			continue
 		}
-		m.connections["0"].Client.Disconnect(0)
-		logger.Info("disconnect mqtt broker success, broker: " + m.connections["0"].Broker + ", clientId: " + m.connections["0"].ClientId)
-		delete(m.connections, "0")
-	} else {
-		for tag, _ := range m.connections {
-			if len(m.connections[tag].Topics) > 0 {
-				topics := make([]string, 0)
-				for _, topic := range m.connections[tag].Topics {
-					topics = append(topics, topic.Topic)
+		c.mu.RLock()
+		client := c.Client
+		topics := append([]SubTopics(nil), c.Topics...)
+		c.mu.RUnlock()
+		if client != nil {
+			if len(topics) > 0 {
+				names := make([]string, 0, len(topics))
+				for _, t := range topics {
+					names = append(names, t.Topic)
 				}
-				m.connections[tag].Client.Unsubscribe(topics...)
+				client.Unsubscribe(names...)
 			}
-			m.connections[tag].Client.Disconnect(0)
-			logger.Info("disconnect mqtt broker success, tag: " + tag + ", broker: " + m.connections[tag].Broker + ", clientId: " + m.connections[tag].ClientId)
-			delete(m.connections, tag)
+			client.Disconnect(0)
 		}
 	}
 }
-
 func (m *mqtt) Check() error {
-	var err error
-	if m.multi {
-		for tag, conn := range m.connections {
-			if !conn.Client.IsConnected() {
-				logger.Error("mqtt client not connected, tag: " + tag)
-				conn.Client = paho.NewClient(paho.NewClientOptions().SetCleanSession(false).SetAutoReconnect(true).AddBroker(conn.Broker).SetClientID(conn.ClientId).SetUsername(conn.Username).SetPassword(conn.Password).SetOnConnectHandler(conn.onConnectHandler))
-				if token := conn.Client.Connect(); token.Wait() && token.Error() != nil {
-					logger.Error("reconnect mqtt broker failed, tag: " + tag + ", err: " + token.Error().Error())
-					err = token.Error()
-				}
-				m.connections[tag] = conn
-			}
-		}
-	} else {
-		conn := m.connections["0"]
-		if !conn.Client.IsConnected() {
-			logger.Error("mqtt client not connected")
-			conn.Client = paho.NewClient(paho.NewClientOptions().SetCleanSession(false).SetAutoReconnect(true).AddBroker(conn.Broker).SetClientID(conn.ClientId).SetUsername(conn.Username).SetPassword(conn.Password).SetOnConnectHandler(conn.onConnectHandler))
-			if token := conn.Client.Connect(); token.Wait() && token.Error() != nil {
-				logger.Error("reconnect mqtt broker failed, err: " + token.Error().Error())
-				err = token.Error()
-			}
-			m.connections["0"] = conn
+	m.mu.RLock()
+	conns := make([]*connection, 0, len(m.connections))
+	for _, c := range m.connections {
+		conns = append(conns, c)
+	}
+	m.mu.RUnlock()
+	var first error
+	for _, c := range conns {
+		if _, err := c.connect(); err != nil && first == nil {
+			first = err
 		}
 	}
-	return err
+	return first
 }
-
-// safeHandler 包装MessageHandler，捕获panic
 func safeHandler(handler paho.MessageHandler) paho.MessageHandler {
 	return func(client paho.Client, msg paho.Message) {
 		defer func() {
 			if r := recover(); r != nil {
-				logger.Error("mqtt message handler panic: " + msg.Topic() + ", error: " + r.(string))
+				logger.Error("mqtt message handler panic: " + fmt.Sprint(r))
 			}
 		}()
-		handler(client, msg)
+		if handler != nil {
+			handler(client, msg)
+		}
 	}
 }
-
-func (m *mqtt) Subscribe(tag, topic string, qos byte, handlerFunc paho.MessageHandler) error {
-	conn, err := m.GetConnection(tag)
+func (m *mqtt) Subscribe(tag, topic string, qos byte, handler paho.MessageHandler) error {
+	c, err := m.GetConnection(tag)
 	if err != nil {
 		return err
 	}
-	// 使用安全包装的handler
-	token := conn.Client.Subscribe(topic, qos, safeHandler(handlerFunc))
-	if token.Error() != nil {
-		logger.Error("subscribe topic failed, topic: " + topic + ", err: " + token.Error().Error())
-		return token.Error()
+	if topic == "" || handler == nil {
+		return errors.New("topic and handler are required")
 	}
-	token.Wait()
-	if tag == "" {
-		tag = "0"
+	client := c.currentClient()
+	if client == nil {
+		return errors.New("mqtt client is unavailable")
 	}
-	m.connections[tag].Topics = append(m.connections[tag].Topics, SubTopics{Topic: topic, Qos: qos, HandlerFunc: &handlerFunc})
+	token := client.Subscribe(topic, qos, safeHandler(handler))
+	if !token.Wait() {
+		return errors.New("mqtt subscribe did not complete")
+	}
+	if err := token.Error(); err != nil {
+		return err
+	}
+	c.trackSubscription(topic, qos, handler)
 	return nil
 }
-
 func (m *mqtt) SubscribeMultiple(tag string, filters map[string]byte, callback paho.MessageHandler) error {
-	conn, err := m.GetConnection(tag)
+	c, err := m.GetConnection(tag)
 	if err != nil {
 		return err
 	}
-	// 使用安全包装的handler
-	token := conn.Client.SubscribeMultiple(filters, safeHandler(callback))
-	if token.Error() != nil {
-		logger.Error("subscribe Topics failed, err: " + token.Error().Error())
-		return token.Error()
+	if len(filters) == 0 || callback == nil {
+		return errors.New("filters and callback are required")
 	}
-	token.Wait()
-	if tag == "" {
-		tag = "0"
+	client := c.currentClient()
+	if client == nil {
+		return errors.New("mqtt client is unavailable")
 	}
-	for topic, _ := range filters {
-		m.connections[tag].Topics = append(m.connections[tag].Topics, SubTopics{Topic: topic, Qos: filters[topic], HandlerFunc: &callback})
+	token := client.SubscribeMultiple(filters, safeHandler(callback))
+	if !token.Wait() {
+		return errors.New("mqtt subscribe did not complete")
+	}
+	if err := token.Error(); err != nil {
+		return err
+	}
+	for topic, qos := range filters {
+		c.trackSubscription(topic, qos, callback)
 	}
 	return nil
 }
-
 func (m *mqtt) Publish(tag, topic string, qos byte, retained bool, payload interface{}) error {
-	conn, err := m.GetConnection(tag)
+	c, err := m.GetConnection(tag)
 	if err != nil {
 		return err
 	}
-	if token := conn.Client.Publish(topic, qos, retained, payload); token.Wait() && token.Error() != nil {
-		logger.Error("publish topic failed, topic: " + topic + ", err: " + token.Error().Error())
-		return token.Error()
+	if topic == "" {
+		return errors.New("topic is required")
 	}
-	return nil
+	client := c.currentClient()
+	if client == nil {
+		return errors.New("mqtt client is unavailable")
+	}
+	token := client.Publish(topic, qos, retained, payload)
+	if !token.Wait() {
+		return errors.New("mqtt publish did not complete")
+	}
+	return token.Error()
 }
 func (m *mqtt) UnSubscribe(tag string, topics ...string) error {
-	conn, err := m.GetConnection(tag)
+	c, err := m.GetConnection(tag)
 	if err != nil {
 		return err
 	}
-	if token := conn.Client.Unsubscribe(topics...); token.Wait() && token.Error() != nil {
-		logger.Error("unsubscribe Topics failed, err: " + token.Error().Error())
-		return token.Error()
+	if len(topics) == 0 {
+		return errors.New("topics are required")
 	}
+	client := c.currentClient()
+	if client == nil {
+		return errors.New("mqtt client is unavailable")
+	}
+	token := client.Unsubscribe(topics...)
+	if !token.Wait() {
+		return errors.New("mqtt unsubscribe did not complete")
+	}
+	if err := token.Error(); err != nil {
+		return err
+	}
+	c.removeSubscriptions(topics...)
 	return nil
 }
-
 func generateRandHexString(sl int) string {
 	source := []byte("0123456789abcdef")
-	result := []byte{}
+	result := make([]byte, sl)
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
-	for i := 0; i < sl; i++ {
-		result = append(result, source[r.Intn(len(source))])
+	for i := range result {
+		result[i] = source[r.Intn(len(source))]
 	}
 	return string(result)
 }
