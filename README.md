@@ -24,17 +24,37 @@ go:
 ```
 
 ### 配置中心的mqtt-test.yml配置,单连接
+#### EMQX等常规配置
 ```yaml
 go:
   data:
     mqtt:
-      multi: false
-      broker: tcp://172.30.226.52:1883
-      clientId: go-mqtt-client
-      username:
-      password:
+      broker: tcp://172.16.88.119:1883
+      clientId: ris-dish-mqtt-client
+      username: jhkmp
+      password: t2RtU2HuM4^3
+```
+
+#### 阿里云消息队列MQTT版配置
+```yaml
+go:
+  data:
+    mqtt:
+      aliyun: true
+      accessKey: ${MQTT_ACCESS_KEY}
+      secretKey: ${MQTT_SECRET_KEY}
+      broker: tcp://post-cn-6tf52y9w801.mqtt.aliyuncs.com:1883
+      instance: post-cn-6tf52y9w801
+      region: cn-hangzhou
+      group: GID_goclient
+      deviceId: test001 # clientId=GID_goclient@@@test001；空值时生成6位随机hex
+      allow_topics: "biz/table/#,biz/sync/down"
+      token_expired: 60 # 分钟
+      actions: R,W # R-订阅，W-发布
 
 ```
+阿里云模式会在连接前申请并缓存 token。插件健康检查发现 token 剩余有效期不超过 5 分钟时，会重新申请 token、重建连接并恢复已订阅的主题。请通过环境变量或配置中心安全注入 AK/SK。
+
 ### 配置中心的mqtt-test.yml配置,多连接
 ```yaml
 go:

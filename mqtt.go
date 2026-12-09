@@ -1,9 +1,20 @@
 package mqtt
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
+	"net/http"
+	"net/url"
+	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -25,11 +36,16 @@ type mqtt struct {
 	connections map[string]*connection
 }
 type connection struct {
-	mu                                   sync.RWMutex
-	reconnectMu                          sync.Mutex
-	Client                               paho.Client
-	Broker, ClientId, Username, Password string
-	Topics                               []SubTopics
+	mu                                                      sync.RWMutex
+	reconnectMu                                             sync.Mutex
+	Client                                                  paho.Client
+	Broker, ClientId, Username, Password                    string
+	Topics                                                  []SubTopics
+	Aliyun                                                  bool
+	AccessKey, SecretKey, Instance, Region, Group, DeviceID string
+	AllowedTopics, Actions, Token                           string
+	TokenExpired                                            time.Duration
+	TokenExpiresAt                                          time.Time
 }
 type SubTopics struct {
 	Topic       string
@@ -68,11 +84,49 @@ func (m *mqtt) Init(data []byte) {
 			m.initConnection(tag, conf.String("go.data.mqtt."+tag+".broker"), conf.String("go.data.mqtt."+tag+".clientId"), conf.String("go.data.mqtt."+tag+".username"), conf.String("go.data.mqtt."+tag+".password"))
 		}
 	} else {
-		m.initConnection("0", conf.String("go.data.mqtt.broker"), conf.String("go.data.mqtt.clientId"), conf.String("go.data.mqtt.username"), conf.String("go.data.mqtt.password"))
+		c := &connection{Broker: conf.String("go.data.mqtt.broker"), ClientId: conf.String("go.data.mqtt.clientId"), Username: conf.String("go.data.mqtt.username"), Password: conf.String("go.data.mqtt.password"), Topics: make([]SubTopics, 0)}
+		if conf.Bool("go.data.mqtt.aliyun") {
+			c.Aliyun = true
+			c.AccessKey = configSecret(conf.String("go.data.mqtt.accessKey"))
+			c.SecretKey = configSecret(conf.String("go.data.mqtt.secretKey"))
+			c.Instance = conf.String("go.data.mqtt.instance")
+			c.Region = conf.String("go.data.mqtt.region")
+			c.Group = conf.String("go.data.mqtt.group")
+			c.DeviceID = conf.String("go.data.mqtt.deviceId")
+			c.AllowedTopics = conf.String("go.data.mqtt.allow_topics")
+			c.Actions = conf.String("go.data.mqtt.actions")
+			if c.Actions == "" {
+				c.Actions = "R,W"
+			}
+			minutes := conf.Int("go.data.mqtt.token_expired")
+			if minutes <= 0 {
+				minutes = 60
+			}
+			c.TokenExpired = time.Duration(minutes) * time.Minute
+			if c.DeviceID == "" {
+				c.DeviceID = generateRandHexString(6)
+			}
+			c.ClientId = c.Group + "@@@" + c.DeviceID
+			c.Username = "Token|" + c.AccessKey + "|" + c.Instance
+			if err := c.refreshToken(); err != nil {
+				logger.Error("request aliyun mqtt token failed, err: " + err.Error())
+				return
+			}
+		}
+		m.initConnectionValue("0", c)
 	}
+}
+func configSecret(value string) string {
+	if strings.HasPrefix(value, "${") && strings.HasSuffix(value, "}") {
+		return os.Getenv(strings.TrimSuffix(strings.TrimPrefix(value, "${"), "}"))
+	}
+	return value
 }
 func (m *mqtt) initConnection(tag, broker, id, user, password string) {
 	c := &connection{Broker: broker, ClientId: id + "-" + generateRandHexString(4), Username: user, Password: password, Topics: make([]SubTopics, 0)}
+	m.initConnectionValue(tag, c)
+}
+func (m *mqtt) initConnectionValue(tag string, c *connection) {
 	m.mu.Lock()
 	if m.connections == nil {
 		m.connections = make(map[string]*connection)
@@ -84,7 +138,71 @@ func (m *mqtt) initConnection(tag, broker, id, user, password string) {
 	}
 }
 func (c *connection) newClient() paho.Client {
-	return paho.NewClient(paho.NewClientOptions().SetCleanSession(false).SetAutoReconnect(true).AddBroker(c.Broker).SetClientID(c.ClientId).SetUsername(c.Username).SetPassword(c.Password).SetOnConnectHandler(c.onConnectHandler))
+	options := paho.NewClientOptions().SetCleanSession(c.Aliyun).SetAutoReconnect(true).AddBroker(c.Broker).SetClientID(c.ClientId).SetUsername(c.Username).SetPassword(c.Password).SetOnConnectHandler(c.onConnectHandler)
+	return paho.NewClient(options)
+}
+func (c *connection) refreshToken() error {
+	if c.AccessKey == "" || c.SecretKey == "" || c.Instance == "" || c.Region == "" {
+		return errors.New("aliyun mqtt requires accessKey, secretKey, instance and region")
+	}
+	nonce := make([]byte, 16)
+	if _, err := rand.Read(nonce); err != nil {
+		return fmt.Errorf("generate token nonce: %w", err)
+	}
+	now := time.Now().UTC()
+	params := map[string]string{"AccessKeyId": c.AccessKey, "Action": "ApplyToken", "Actions": c.Actions, "ExpireTime": fmt.Sprintf("%d", now.Add(c.TokenExpired).UnixMilli()), "Format": "JSON", "InstanceId": c.Instance, "RegionId": c.Region, "Resources": c.AllowedTopics, "SignatureMethod": "HMAC-SHA1", "SignatureNonce": hex.EncodeToString(nonce), "SignatureVersion": "1.0", "Timestamp": now.Format("2006-01-02T15:04:05Z"), "Version": "2020-04-20"}
+	params["Signature"] = signAliyunRequest(params, c.SecretKey)
+	query := url.Values{}
+	for key, value := range params {
+		query.Set(key, value)
+	}
+	req, err := http.NewRequest(http.MethodPost, "https://onsmqtt."+c.Region+".aliyuncs.com/?"+query.Encode(), nil)
+	if err != nil {
+		return fmt.Errorf("build ApplyToken request: %w", err)
+	}
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("request ApplyToken: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return fmt.Errorf("read ApplyToken response: %w", err)
+	}
+	var result struct {
+		Token   string
+		Code    string
+		Message string
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		return fmt.Errorf("decode ApplyToken response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || result.Token == "" {
+		return fmt.Errorf("ApplyToken failed (HTTP %s, code %s): %s", resp.Status, result.Code, result.Message)
+	}
+	c.Token = "RW|" + result.Token
+	c.Password = c.Token
+	c.TokenExpiresAt = now.Add(c.TokenExpired)
+	return nil
+}
+func signAliyunRequest(params map[string]string, secret string) string {
+	keys := make([]string, 0, len(params))
+	for key := range params {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	pairs := make([]string, 0, len(keys))
+	for _, key := range keys {
+		pairs = append(pairs, aliyunEscape(key)+"="+aliyunEscape(params[key]))
+	}
+	mac := hmac.New(sha1.New, []byte(secret+"&"))
+	_, _ = io.WriteString(mac, "POST&%2F&"+aliyunEscape(strings.Join(pairs, "&")))
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
+}
+func aliyunEscape(value string) string {
+	value = strings.ReplaceAll(url.QueryEscape(value), "+", "%20")
+	return strings.ReplaceAll(value, "%7E", "~")
 }
 func (c *connection) currentClient() paho.Client { c.mu.RLock(); defer c.mu.RUnlock(); return c.Client }
 func (c *connection) connect() (paho.Client, error) {
@@ -224,6 +342,26 @@ func (m *mqtt) Check() error {
 	m.mu.RUnlock()
 	var first error
 	for _, c := range conns {
+		if c.Aliyun && (c.TokenExpiresAt.IsZero() || time.Until(c.TokenExpiresAt) <= 5*time.Minute) {
+			c.reconnectMu.Lock()
+			c.mu.RLock()
+			old := c.Client
+			c.mu.RUnlock()
+			if old != nil {
+				old.Disconnect(250)
+			}
+			if err := c.refreshToken(); err != nil {
+				if first == nil {
+					first = err
+				}
+				c.reconnectMu.Unlock()
+				continue
+			}
+			c.mu.Lock()
+			c.Client = nil
+			c.mu.Unlock()
+			c.reconnectMu.Unlock()
+		}
 		if _, err := c.connect(); err != nil && first == nil {
 			first = err
 		}

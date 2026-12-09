@@ -1,10 +1,17 @@
 go:
   data:
     mqtt:
-      broker: tcp://172.30.226.52:1883
-      clientId: go-mqtt-client
-      username:
-      password:
+      aliyun: true
+      accessKey: ${MQTT_ACCESS_KEY}
+      secretKey: ${MQTT_SECRET_KEY}
+      broker: tcp://post-cn-6tf52y9w801.mqtt.aliyuncs.com:1883
+      instance: post-cn-6tf52y9w801
+      region: cn-hangzhou
+      group: GID_goclient
+      deviceId: test001
+      allow_topics: "biz/table/#,biz/sync/down"
+      token_expired: 60
+      actions: R,W
       subscribe:
         - topic: /test/topic
           qos: 0
