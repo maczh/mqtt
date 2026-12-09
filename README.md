@@ -47,7 +47,7 @@ go:
       instance: post-cn-6tf52y9w801
       region: cn-hangzhou
       group: GID_goclient
-      deviceId: test001 # clientId=GID_goclient@@@test001；空值时生成6位随机hex
+      deviceId: test001 # clientId=GID_goclient@@@test001；空值时生成6位随机hex，后缀若是+，则自动改成_hex(6)后缀
       allow_topics: "biz/table/#,biz/sync/down"
       token_expired: 60 # 分钟
       actions: R,W # R-订阅，W-发布

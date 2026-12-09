@@ -105,6 +105,8 @@ func (m *mqtt) Init(data []byte) {
 			c.TokenExpired = time.Duration(minutes) * time.Minute
 			if c.DeviceID == "" {
 				c.DeviceID = generateRandHexString(6)
+			} else if strings.HasSuffix(c.DeviceID, "+") {
+				c.DeviceID = strings.TrimSuffix(c.DeviceID, "+") + "_" + generateRandHexString(6)
 			}
 			c.ClientId = c.Group + "@@@" + c.DeviceID
 			c.Username = "Token|" + c.AccessKey + "|" + c.Instance
