@@ -2,7 +2,7 @@ package mqtt
 
 import (
 	"crypto/hmac"
-	"crypto/rand"
+	cryptorand "crypto/rand"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/hex"
@@ -79,45 +79,60 @@ func (m *mqtt) Init(data []byte) {
 	tags := append([]string(nil), m.tags...)
 	multi := m.multi
 	m.mu.Unlock()
-	if multi {
-		for _, tag := range tags {
-			m.initConnection(tag, conf.String("go.data.mqtt."+tag+".broker"), conf.String("go.data.mqtt."+tag+".clientId"), conf.String("go.data.mqtt."+tag+".username"), conf.String("go.data.mqtt."+tag+".password"))
+	if !multi {
+		tags = []string{"0"}
+	}
+	for _, tag := range tags {
+		prefix := "go.data.mqtt."
+		if multi {
+			prefix += tag + "."
 		}
-	} else {
-		c := &connection{Broker: conf.String("go.data.mqtt.broker"), ClientId: conf.String("go.data.mqtt.clientId"), Username: conf.String("go.data.mqtt.username"), Password: conf.String("go.data.mqtt.password"), Topics: make([]SubTopics, 0)}
-		if conf.Bool("go.data.mqtt.aliyun") {
-			c.Aliyun = true
-			c.AccessKey = configSecret(conf.String("go.data.mqtt.accessKey"))
-			c.SecretKey = configSecret(conf.String("go.data.mqtt.secretKey"))
-			c.Instance = conf.String("go.data.mqtt.instance")
-			c.Region = conf.String("go.data.mqtt.region")
-			c.Group = conf.String("go.data.mqtt.group")
-			c.DeviceID = conf.String("go.data.mqtt.deviceId")
-			c.AllowedTopics = conf.String("go.data.mqtt.allow_topics")
-			c.Actions = conf.String("go.data.mqtt.actions")
-			if c.Actions == "" {
-				c.Actions = "R,W"
-			}
-			minutes := conf.Int("go.data.mqtt.token_expired")
-			if minutes <= 0 {
-				minutes = 60
-			}
-			c.TokenExpired = time.Duration(minutes) * time.Minute
-			if c.DeviceID == "" {
-				c.DeviceID = generateRandHexString(6)
-			} else if strings.HasSuffix(c.DeviceID, "+") {
-				c.DeviceID = strings.TrimSuffix(c.DeviceID, "+") + "_" + generateRandHexString(6)
-			}
-			c.ClientId = c.Group + "@@@" + c.DeviceID
-			c.Username = "Token|" + c.AccessKey + "|" + c.Instance
-			if err := c.refreshToken(); err != nil {
-				logger.Error("request aliyun mqtt token failed, err: " + err.Error())
-				return
-			}
+		c, err := connectionFromConfig(conf, prefix, multi)
+		if err != nil {
+			logger.Error("configure mqtt connection failed, tag: " + tag + ", err: " + err.Error())
+			continue
 		}
-		m.initConnectionValue("0", c)
+		m.initConnectionValue(tag, c)
 	}
 }
+func connectionFromConfig(conf *koanf.Koanf, prefix string, multi bool) (*connection, error) {
+	c := &connection{Broker: conf.String(prefix + "broker"), ClientId: conf.String(prefix + "clientId"), Username: conf.String(prefix + "username"), Password: conf.String(prefix + "password"), Topics: make([]SubTopics, 0)}
+	if conf.Bool(prefix + "aliyun") {
+		c.Aliyun = true
+		c.AccessKey = configSecret(conf.String(prefix + "accessKey"))
+		c.SecretKey = configSecret(conf.String(prefix + "secretKey"))
+		c.Instance = conf.String(prefix + "instance")
+		c.Region = conf.String(prefix + "region")
+		c.Group = conf.String(prefix + "group")
+		c.DeviceID = conf.String(prefix + "deviceId")
+		c.AllowedTopics = conf.String(prefix + "allow_topics")
+		c.Actions = conf.String(prefix + "actions")
+		if c.Actions == "" {
+			c.Actions = "R,W"
+		}
+		minutes := conf.Int(prefix + "token_expired")
+		if minutes <= 0 {
+			minutes = 60
+		}
+		c.TokenExpired = time.Duration(minutes) * time.Minute
+		if c.DeviceID == "" {
+			c.DeviceID = generateRandHexString(6)
+		} else if strings.HasSuffix(c.DeviceID, "+") {
+			c.DeviceID = strings.TrimSuffix(c.DeviceID, "+") + "_" + generateRandHexString(6)
+		}
+		c.ClientId = c.Group + "@@@" + c.DeviceID
+		c.Username = "Token|" + c.AccessKey + "|" + c.Instance
+		if err := c.refreshToken(); err != nil {
+			logger.Error("request aliyun mqtt token failed, err: " + err.Error())
+			return nil, err
+		}
+	}
+	if multi && !c.Aliyun {
+		c.ClientId += "-" + generateRandHexString(4)
+	}
+	return c, nil
+}
+
 func configSecret(value string) string {
 	if strings.HasPrefix(value, "${") && strings.HasSuffix(value, "}") {
 		return os.Getenv(strings.TrimSuffix(strings.TrimPrefix(value, "${"), "}"))
@@ -148,7 +163,7 @@ func (c *connection) refreshToken() error {
 		return errors.New("aliyun mqtt requires accessKey, secretKey, instance and region")
 	}
 	nonce := make([]byte, 16)
-	if _, err := rand.Read(nonce); err != nil {
+	if _, err := cryptorand.Read(nonce); err != nil {
 		return fmt.Errorf("generate token nonce: %w", err)
 	}
 	now := time.Now().UTC()
